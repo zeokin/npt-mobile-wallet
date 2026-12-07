@@ -89,6 +89,11 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # The action's default also installs the legacy "tools" package,
+          # which Google removed from the SDK repository (sdkmanager then
+          # fails with "Failed to find package 'tools'").
+          packages: 'platform-tools'
 
       - name: Install Android NDK
         run: echo "y" | sdkmanager "ndk;27.0.12077973" > /dev/null
@@ -103,13 +108,21 @@ jobs:
       - name: Type-check frontend
         run: npx tsc --noEmit
 
+      # Old WebViews have no flex `gap`; see "Old WebViews" in the README.
+      - name: Check flex gaps for old WebViews
+        run: npm run check:gap
+
       - name: Build Android APK (unsigned)
         env:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
         # --apk skips the AAB build. The AAB rebuild uses different
         # feature flags, so cargo treats it as a fresh config and
         # duplicates the target dir, filling the runner's disk.
-        run: npx @tauri-apps/cli android build --apk --target aarch64 --target x86_64
+        # Use cargo-tauri for the whole build: Gradle calls back into
+        # `cargo tauri android android-studio-script`, and that must be the
+        # same CLI version as the outer command (a newer cargo-tauri expects
+        # a cli-options-server.json that the older npm CLI does not write).
+        run: cargo tauri android build --apk --target aarch64 --target x86_64
 
       - name: Upload unsigned APK as artifact
         uses: actions/upload-artifact@v4

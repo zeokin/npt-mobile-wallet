@@ -1,9 +1,14 @@
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { ChevronLeft, Eye, EyeOff } from "lucide-react";
-import { createWallet, deleteWallet } from "../api/rpc";
+import { discardNewWallet, finishNewWallet, prepareNewWallet } from "../api/rpc";
 import { useWalletStore } from "../store/wallet-store";
+import { useSecureScreen } from "../hooks/useSecureScreen";
+import { getPasswordStrength, MIN_PASSWORD_LENGTH } from "../lib/password";
+import { errorText } from "../lib/errors";
+import { useT } from "../i18n";
+import Rich from "../i18n/Rich";
 import NeptuneLogo from "../components/ui/NeptuneLogo";
 import NeptuneText from "../components/ui/NeptuneText";
 
@@ -18,23 +23,9 @@ function pickRandom(max: number, count: number, exclude?: number): number[] {
   return indices;
 }
 
-function getPasswordStrength(pw: string): { label: string; color: string; width: string } {
-  if (pw.length === 0) return { label: "", color: "", width: "0%" };
-  let score = 0;
-  if (pw.length >= 8) score++;
-  if (pw.length >= 12) score++;
-  if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) score++;
-  if (/\d/.test(pw)) score++;
-  if (/[^a-zA-Z0-9]/.test(pw)) score++;
-
-  if (score <= 1) return { label: "Weak", color: "var(--npt-error)", width: "25%" };
-  if (score <= 2) return { label: "Fair", color: "var(--npt-warning)", width: "50%" };
-  if (score <= 3) return { label: "Good", color: "var(--npt-blue)", width: "75%" };
-  return { label: "Strong", color: "var(--npt-success)", width: "100%" };
-}
-
 export default function SeedCreateScreen() {
   const navigate = useNavigate();
+  const t = useT();
 
   const [step, setStep] = useState<"password" | "words" | "verify">("password");
   const [pin, setPin] = useState("");
@@ -49,6 +40,19 @@ export default function SeedCreateScreen() {
   const [quizPositions, setQuizPositions] = useState<number[]>([]);
   const [selectedAnswer, setSelectedAnswer] = useState<string | null>(null);
   const [showResult, setShowResult] = useState(false);
+  const [finishing, setFinishing] = useState(false);
+  // Set once the wallet is saved; until then leaving the screen discards it.
+  const savedRef = useRef(false);
+
+  // The seed words are secret: no screenshots while they (or the quiz) show.
+  useSecureScreen(step !== "password");
+
+  // Leaving without finishing the quiz must not keep the generated wallet.
+  useEffect(() => {
+    return () => {
+      if (!savedRef.current) discardNewWallet().catch(() => {});
+    };
+  }, []);
 
   const quizOptions = useMemo(() => {
     if (words.length === 0 || quizPositions.length === 0) return [];
@@ -57,31 +61,38 @@ export default function SeedCreateScreen() {
     const correct = words[correctIdx];
     const others = pickRandom(words.length, 3, correctIdx).map((i) => words[i]);
     const options = [correct, ...others];
-    return options.sort(() => correct.charCodeAt(0) + others.length - 150);
+    // Fisher–Yates shuffle so the correct answer lands in a random slot. (The
+    // old `sort` used a constant comparator, which always pushed it to D.)
+    for (let i = options.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [options[i], options[j]] = [options[j], options[i]];
+    }
+    return options;
   }, [words, quizPositions, quizIndex]);
 
   const strength = getPasswordStrength(pin);
 
   const handleCreateWallet = async () => {
-    if (pin.length < 8) {
-      toast.error("Password must be at least 8 characters");
+    if (pin.length < MIN_PASSWORD_LENGTH) {
+      toast.error(t("create.tooShort", { n: MIN_PASSWORD_LENGTH }));
       return;
     }
     if (pin !== confirmPin) {
-      toast.error("Passwords do not match");
+      toast.error(t("create.mismatch"));
       setConfirmPin("");
       return;
     }
     setLoading(true);
     try {
-      const w = await createWallet(pin);
+      // Generated in memory only; saved after the backup quiz.
+      const w = await prepareNewWallet(pin);
       setWords(w);
       const positions = pickRandom(w.length, TOTAL_QUESTIONS);
       setQuizPositions(positions);
       setQuizIndex(0);
       setStep("words");
     } catch (e) {
-      toast.error(String(e));
+      toast.error(errorText(e));
     } finally {
       setLoading(false);
     }
@@ -110,10 +121,23 @@ export default function SeedCreateScreen() {
     }
 
     if (quizIndex + 1 >= TOTAL_QUESTIONS) {
-      useWalletStore.getState().reset();
-      toast.success("Wallet created successfully!");
-      // Same as import — silent initial sync for a freshly created wallet.
-      navigate("/wallet", { replace: true, state: { freshImport: true } });
+      if (finishing) return;
+      setFinishing(true);
+      try {
+        // The backup is verified: now the wallet is saved to the device.
+        await finishNewWallet();
+        savedRef.current = true;
+        setPin("");
+        setConfirmPin("");
+        useWalletStore.getState().reset();
+        toast.success(t("create.created"));
+        // Same as import — silent initial sync for a freshly created wallet.
+        navigate("/wallet", { replace: true, state: { freshImport: true } });
+      } catch (e) {
+        toast.error(errorText(e));
+      } finally {
+        setFinishing(false);
+      }
     } else {
       setQuizIndex(quizIndex + 1);
       setSelectedAnswer(null);
@@ -122,7 +146,8 @@ export default function SeedCreateScreen() {
   };
 
   const handleCancel = async () => {
-    try { await deleteWallet(); } catch { /* ignore */ }
+    // Nothing was saved yet: just forget the generated wallet.
+    try { await discardNewWallet(); } catch { /* ignore */ }
     navigate("/", { replace: true });
   };
 
@@ -137,10 +162,11 @@ export default function SeedCreateScreen() {
         <button
           onClick={step === "password" ? handleCancel : handleBackToWords}
           className="text-[var(--npt-text)]"
+          aria-label={t("common.back")}
         >
           <ChevronLeft size={24} />
         </button>
-        <h1 className="flex-1 text-center text-lg font-semibold pr-4">Create New Wallet</h1>
+        <h1 className="flex-1 text-center text-lg font-semibold pr-4">{t("create.title")}</h1>
       </div>
 
       <div className="flex-1 overflow-y-auto">
@@ -155,12 +181,12 @@ export default function SeedCreateScreen() {
 
             {/* White password section */}
             <div className="h-3/4 bg-white shadow-2xl shadow-black px-4 pb-4 flex flex-col rounded-t-3xl">
-              <h2 className="h-1/6 flex text-lg text-center font-bold flex-col justify-center item-center text-[var(--npt-muted)]">Create new Password</h2>
+              <h2 className="h-1/6 flex text-lg text-center font-bold flex-col justify-center item-center text-[var(--npt-muted)]">{t("create.passwordTitle")}</h2>
 
               <div className="h-5/6 flex space-y-5 flex-col gap-1">
                 {/* New password */}
                 <div>
-                  <label className="block text-xs text-[var(--npt-muted)]">Enter new password</label>
+                  <label className="block text-xs text-[var(--npt-muted)]">{t("create.newPassword")}</label>
                   <div className="flex items-center border-b border-[var(--npt-border)]">
                     <input
                       type={showPin ? "text" : "password"}
@@ -172,6 +198,7 @@ export default function SeedCreateScreen() {
                       type="button"
                       onClick={() => setShowPin(!showPin)}
                       className="text-[var(--npt-muted)]"
+                      aria-label={t("common.showPassword")}
                     >
                       {showPin ? <EyeOff size={18} /> : <Eye size={18} />}
                     </button>
@@ -194,7 +221,7 @@ export default function SeedCreateScreen() {
 
                 {/* Repeat password */}
                 <div>
-                  <label className="block text-xs text-[var(--npt-muted)]">Repeat password</label>
+                  <label className="block text-xs text-[var(--npt-muted)]">{t("create.repeatPassword")}</label>
                   <div className="flex items-center border-b border-[var(--npt-border)]">
                     <input
                       type={showConfirm ? "text" : "password"}
@@ -207,6 +234,7 @@ export default function SeedCreateScreen() {
                       type="button"
                       onClick={() => setShowConfirm(!showConfirm)}
                       className="text-[var(--npt-muted)]"
+                      aria-label={t("common.showPassword")}
                     >
                       {showConfirm ? <EyeOff size={18} /> : <Eye size={18} />}
                     </button>
@@ -220,7 +248,7 @@ export default function SeedCreateScreen() {
                     disabled={loading}
                     className="w-1/2 py-1 rounded-full bg-[var(--npt-blue)] text-white font-semibold disabled:opacity-50 active:opacity-90 transition-opacity"
                   >
-                    {loading ? "Creating..." : "Continue"}
+                    {loading ? t("create.creating") : t("common.continue")}
                   </button>
                 </div>
               </div>
@@ -235,9 +263,7 @@ export default function SeedCreateScreen() {
               <div className="w-5 h-5 rounded-full bg-white/20 flex items-center justify-center shrink-0">
                 <span className="text-white text-xs font-bold">!</span>
               </div>
-              <p className="text-sm text-white font-medium">
-                Never share your seed phrase!
-              </p>
+              <p className="text-sm text-white font-medium">{t("create.neverShare")}</p>
             </div>
             <div className="grid grid-cols-3 gap-2 px-4">
               {words.map((word, i) => (
@@ -257,13 +283,13 @@ export default function SeedCreateScreen() {
                 onClick={() => setStep("verify")}
                 className="w-2/3 py-1 rounded-full bg-[var(--npt-blue)] text-white font-semibold active:opacity-90"
               >
-                I've Written Them Down
+                {t("create.writtenDown")}
               </button>
               <button
                 onClick={handleCancel}
                 className="w-2/3 py-1 rounded-full text-white text-sm bg-[var(--npt-strong-muted)]"
               >
-                Cancel
+                {t("common.cancel")}
               </button>
             </div>
           </div>
@@ -289,15 +315,16 @@ export default function SeedCreateScreen() {
               ))}
             </div>
 
-            <p className="text-sm text-[var(--npt-text)] text-center">
-              Question {quizIndex + 1} of {TOTAL_QUESTIONS}: What is word{" "}
-              <span className="text-[var(--npt-blue)] font-bold">#{currentWordPos + 1}</span>?
+            <p className="text-sm text-[var(--npt-text)] text-center [&_b]:text-[var(--npt-blue)]">
+              <Rich
+                text={t("create.question", { n: quizIndex + 1, total: TOTAL_QUESTIONS, word: currentWordPos + 1 })}
+              />
             </p>
 
             <div className="grid grid-cols-1 gap-2">
               {quizOptions.map((option, i) => {
                 let style = "border-[var(--npt-border)] bg-white";
-                if (showResult && option === correctWord) {
+                if (showResult && isCorrect && option === correctWord) {
                   style = "border-[var(--npt-success)] bg-green-50";
                 } else if (showResult && selectedAnswer === option && !isCorrect) {
                   style = "border-[var(--npt-error)] bg-red-50";
@@ -331,9 +358,9 @@ export default function SeedCreateScreen() {
 
                 {isCorrect
                   ? quizIndex + 1 >= TOTAL_QUESTIONS
-                    ? "All correct! Your backup is verified."
-                    : "Correct! Next question..."
-                  : "Wrong answer. Try again."}
+                    ? t("create.allCorrect")
+                    : t("create.correct")
+                  : t("create.wrong")}
               </div>
             )}
 
@@ -343,19 +370,20 @@ export default function SeedCreateScreen() {
                   onClick={handleBackToWords}
                   className="flex-1 py-1 rounded-full border bg-[var(--npt-strong-muted)] text-white font-semibold"
                 >
-                  Back
+                  {t("common.back")}
                 </button>
               )}
               {showResult && (
                 <button
                   onClick={handleQuizNext}
-                  className="flex-1 w-1/2 py-1 rounded-full bg-[var(--npt-blue)] text-white font-semibold"
+                  disabled={finishing}
+                  className="flex-1 w-1/2 py-1 rounded-full bg-[var(--npt-blue)] text-white font-semibold disabled:opacity-60"
                 >
                   {isCorrect
                     ? quizIndex + 1 >= TOTAL_QUESTIONS
-                      ? "Continue"
-                      : "Next Question"
-                    : "Try Again"}
+                      ? t("common.continue")
+                      : t("create.nextQuestion")
+                    : t("create.tryAgain")}
                 </button>
               )}
             </div>

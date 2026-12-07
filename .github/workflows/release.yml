@@ -79,6 +79,11 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # The action's default also installs the legacy "tools" package,
+          # which Google removed from the SDK repository (sdkmanager then
+          # fails with "Failed to find package 'tools'").
+          packages: 'platform-tools'
 
       - name: Install Android NDK
         run: echo "y" | sdkmanager "ndk;$ANDROID_NDK_VERSION" > /dev/null
@@ -97,7 +102,8 @@ jobs:
       - name: Build Android APK
         run: |
           export NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
-          npx @tauri-apps/cli android build --apk --target aarch64 --target x86_64
+          # cargo-tauri for the whole build (Gradle calls back into it).
+          cargo tauri android build --apk --target aarch64 --target x86_64
 
       - name: Align and sign APK
         env:
@@ -203,6 +209,11 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # The action's default also installs the legacy "tools" package,
+          # which Google removed from the SDK repository (sdkmanager then
+          # fails with "Failed to find package 'tools'").
+          packages: 'platform-tools'
 
       - name: Install Android NDK
         run: echo "y" | sdkmanager "ndk;$ANDROID_NDK_VERSION" > /dev/null
@@ -221,7 +232,8 @@ jobs:
       - name: Build Android AAB
         run: |
           export NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
-          npx @tauri-apps/cli android build --aab --target aarch64 --target x86_64
+          # cargo-tauri for the whole build (Gradle calls back into it).
+          cargo tauri android build --aab --target aarch64 --target x86_64
 
       - name: Sign AAB
         env:
