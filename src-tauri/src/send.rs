@@ -323,7 +323,10 @@ fn submit_error_message(e: &RpcError) -> String {
                 "The transaction has more inputs or outputs than the network allows.".to_string()
             }
             SubmitTransactionError::InvalidTransaction => {
-                "The node rejected the transaction as invalid.".to_string()
+                "The node rejected the transaction as invalid, although the wallet's own \
+                 check of the proof passed. The node may run an incompatible version or \
+                 consider a different chain state. Try another node and report this."
+                    .to_string()
             }
             other => format!("The node refused the transaction: {other}"),
         },
@@ -483,6 +486,16 @@ async fn build_once(
         })
         .await
         .map_err(|e| format!("{e}"))?;
+
+    // Verify the finished proof here before uploading it. A proof that fails
+    // this check is a wallet-side fault; one that passes and is still refused
+    // by the node points at a node or version mismatch.
+    if !transaction.is_valid(network, consensus_rule_set).await {
+        return Err(format!(
+            "The wallet's own check found the transaction proof invalid, so it was not \
+             sent (tip {tip_height}, rules {consensus_rule_set}). Please report this."
+        ));
+    }
 
     Ok(Built {
         transaction,
