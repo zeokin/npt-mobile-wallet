@@ -1,426 +1,337 @@
-import { useEffect, useState, useCallback } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
-import { RefreshCw, Copy, Clock, Send, QrCode } from "lucide-react";
-import { QRCodeSVG } from "qrcode.react";
+import { Copy, List, Plus, QrCode, RefreshCw, Send } from "lucide-react";
 import { toast } from "sonner";
-import {
-  getBlockHeight,
-  syncWallet,
-  connectNode,
-  generateMainAddresses,
-  hasPendingTx,
-  clearPendingTx,
-  checkTransactionMined,
-  loadPendingTx,
-  saveOutgoingHistory,
-} from "../api/rpc";
+import { getBlockHeight, hasPendingTx, newAddress } from "../api/rpc";
 import { useSettingsStore } from "../store/settings-store";
 import { useWalletStore, type ReceiveKeyType } from "../store/wallet-store";
+import { useSendStore } from "../store/send-store";
+import { formatAmount, maxAtoms, parseAmount, sumAmounts } from "../lib/amount";
+import { copyWithToast } from "../lib/clipboard";
+import { errorText } from "../lib/errors";
+import { formatHeight, keyTypeLabel, shortAddress, timeAgo } from "../lib/format";
+import { refreshAddresses, syncNow, isSyncing } from "../lib/sync";
+import { useT } from "../i18n";
 import NavBar from "../components/ui/NavBar";
+import QrModal from "../components/ui/QrModal";
+import AddressesSheet from "../components/AddressesSheet";
+import PendingTxSheet from "../components/PendingTxSheet";
+import TxDetailSheet, { type HistoryItem } from "../components/TxDetailSheet";
+import TxTimeline from "../components/TxTimeline";
 
-const DEFAULT_SUPPORTER = "https://wallet.neptunefundamentals.org";
-const STALE_PENDING_BLOCKS = 20;
-
-// Receive address tabs. Generation is long (copy only); EC-hybrid and viewing
-// are short and get a QR code.
-const ADDR_TABS: { key: ReceiveKeyType; label: string }[] = [
-  { key: "generation", label: "Generation" },
-  { key: "ec_hybrid", label: "EC-hybrid" },
-  { key: "viewing_address", label: "Viewing" },
+// Receive address tabs. The type names are Neptune's and stay untranslated.
+const ADDR_TABS: { key: ReceiveKeyType; label: string; canRenew: boolean }[] = [
+  { key: "ec_hybrid", label: "EC-hybrid", canRenew: true },
+  { key: "viewing_address", label: "Viewing", canRenew: true },
+  { key: "generation", label: "Generation", canRenew: false },
 ];
-
-function PendingBubble({ amount }: { amount: string }) {
-  return (
-    <div className="absolute left-1/2 -translate-x-1/2 top-0 flex flex-col items-center">
-      <div className="bg-white/30 backdrop-blur-sm rounded-xl px-3 py-3">
-        <p className={`text-lg font-bold ${(Number(amount) > 0.0) ? 'text-[var(--npt-error)]' : 'text-[var(--npt-pending)]'} text-center whitespace-nowrap`}>
-          {amount}NPT
-        </p>
-        <p className="text-md font-medium text-[var(--npt-warning)] text-center">
-          pending...
-        </p>
-      </div>
-      {/* Bubble pointer */}
-      <div className="w-0 h-0 border-l-[6px] border-r-[6px] border-t-[15px] border-l-transparent border-r-transparent border-t-white/30" />
-    </div>
-  );
-}
 
 export default function WalletScreen() {
   const navigate = useNavigate();
   const location = useLocation();
-  // Two flavors of "fresh start" that trigger an auto-sync on mount:
-  //   - freshImport: from import/create flows. Store is empty, so ALL
-  //     discovered UTXOs are "new" to the local store. We sync silently.
-  //   - freshUnlock: from unlock flow. Store is persisted with previous
-  //     session's UTXOs, so only truly-new UTXOs will trigger the toast.
-  const freshImport = (location.state as any)?.freshImport === true;
-  const freshUnlock = (location.state as any)?.freshUnlock === true;
-  const freshStart = freshImport || freshUnlock;
+  const t = useT();
+  // "Fresh start" flows trigger a sync on arrival:
+  //   - freshImport: import/create. Everything found is historical → silent.
+  //   - freshUnlock: unlock. Only genuinely new UTXOs are announced.
+  const freshImport = (location.state as { freshImport?: boolean } | null)?.freshImport === true;
+  const freshUnlock = (location.state as { freshUnlock?: boolean } | null)?.freshUnlock === true;
 
-  const { network, connected, setConnected } = useSettingsStore();
-  const { utxos, outgoingTxs, setBalance, setUtxos, mainAddresses, setMainAddresses } = useWalletStore();
+  const { connected, setBlockHeight } = useSettingsStore();
+  const {
+    utxos,
+    spendableBalance,
+    lockedBalance,
+    outgoingTxs,
+    addresses,
+    lastSyncHeight,
+    lastSyncAt,
+    syncStatus,
+    syncError,
+  } = useWalletStore();
+  const sendPhase = useSendStore((s) => s.phase);
 
-  // Clean up old pending transactions that have no addition records
-  useEffect(() => {
-    const store = useWalletStore.getState() as any;
-    if (store.clearPendingWithoutRecords) store.clearPendingWithoutRecords();
-  }, []);
-  const [syncing, setSyncing] = useState(false);
-  const [_syncInfo, setSyncInfo] = useState<string | null>(null);
+  const [addrTab, setAddrTab] = useState<ReceiveKeyType>("ec_hybrid");
+  const [qr, setQr] = useState<{ title: string; address: string } | null>(null);
+  const [showAddresses, setShowAddresses] = useState(false);
+  const [showPending, setShowPending] = useState(false);
+  const [detail, setDetail] = useState<HistoryItem | null>(null);
   const [pendingBlocked, setPendingBlocked] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [now, setNow] = useState(Date.now());
 
-  // Receive address tabs + QR modal. Addresses come straight from the cache
-  // populated on unlock/import — no per-visit derivation (that froze the UI).
-  const [addrTab, setAddrTab] = useState<ReceiveKeyType>("generation");
-  const [qrOpen, setQrOpen] = useState(false);
-  const tabHasQr = addrTab !== "generation";
-  const tabAddress = mainAddresses[addrTab] || "";
+  const syncing = syncStatus === "syncing";
+  const tab = ADDR_TABS.find((x) => x.key === addrTab)!;
+  const current = addresses?.[addrTab] ?? null;
 
-  const unspentUtxos = utxos.filter((u) => !u.likely_spent);
-  const confirmedBalance = unspentUtxos.reduce((sum, u) => sum + (parseFloat(u.amount) || 0), 0);
-  const pendingOutgoing = outgoingTxs
-    .filter((tx) => tx.status === "pending")
-    .reduce((sum, tx) => sum + (parseFloat(tx.amount) || 0) + (parseFloat(tx.fee) || 0), 0);
+  // Balances (exact). Until the first sync with this version the backend
+  // totals are not known yet: derive them from the cached UTXOs.
+  const cachedSpendable = sumAmounts(
+    utxos.filter((u) => !u.likely_spent && !u.locked).map((u) => u.amount)
+  );
+  const spendable =
+    lastSyncAt > 0 ? (parseAmount(spendableBalance) ?? cachedSpendable) : cachedSpendable;
+  const locked = parseAmount(lockedBalance) ?? 0n;
+  const pendingTx = outgoingTxs.find((x) => x.status === "pending") ?? null;
+  const pendingOut = pendingTx ? sumAmounts([pendingTx.amount, pendingTx.fee]) : 0n;
+  const available = maxAtoms(spendable - pendingOut, 0n);
 
-  useEffect(() => {
-    const store = useWalletStore.getState() as any;
-    if (store.loadOutgoingFromAppData) store.loadOutgoingFromAppData();
+  const refreshPendingFlag = useCallback(() => {
+    hasPendingTx().then(setPendingBlocked).catch(() => {});
   }, []);
 
-  const resolvePendingTx = useCallback(async (currentBlockHeight: number): Promise<boolean> => {
-    const isPending = await hasPendingTx();
-    if (!isPending) {
-      setPendingBlocked(false);
-      return false;
-    }
-    setPendingBlocked(true);
-
-    try {
-      const pendingJson = await loadPendingTx();
-      const pendingData = JSON.parse(pendingJson);
-      const additionRecords: string[] = pendingData.addition_record_hexes || [];
-      const pendingTimestamp: number = pendingData.timestamp || 0;
-
-      if (additionRecords.length > 0) {
-        const heights = await checkTransactionMined(additionRecords);
-        if (heights.length > 0) {
-          const store = useWalletStore.getState();
-          const updated = store.outgoingTxs.map((t) =>
-            t.status === "pending"
-              ? { ...t, status: "confirmed" as const, confirmed_height: heights[0] }
-              : t
+  const doSync = useCallback(
+    async (opts: { notify: boolean; showErrors: boolean }) => {
+      try {
+        const outcome = await syncNow();
+        if (opts.notify && outcome.newlyReceived > 0) {
+          toast.success(
+            outcome.newlyReceived === 1
+              ? t("wallet.receivedOne")
+              : t("wallet.receivedMany", { n: outcome.newlyReceived })
           );
-          useWalletStore.setState({ outgoingTxs: updated });
-          saveOutgoingHistory(JSON.stringify(updated)).catch(() => { });
-          setPendingBlocked(false);
-          toast.success(`Transaction sent!`);
-          return false;
         }
-
-        if (pendingTimestamp > 0 && currentBlockHeight > 0) {
-          const now = Math.floor(Date.now() / 1000);
-          const secondsSinceSend = now - pendingTimestamp;
-          const estimatedBlocksSinceSend = Math.floor(secondsSinceSend / 600);
-
-          if (estimatedBlocksSinceSend >= STALE_PENDING_BLOCKS) {
-            await clearPendingTx();
-            const store = useWalletStore.getState();
-            const updated = store.outgoingTxs.filter((t) => t.status !== "pending");
-            useWalletStore.setState({ outgoingTxs: updated });
-            saveOutgoingHistory(JSON.stringify(updated)).catch(() => { });
-            setPendingBlocked(false);
-            toast("Stale pending transaction auto-cleared.");
-            return false;
-          }
-        }
+        if (outcome.pending === "dropped") toast(t("wallet.dropped"));
+      } catch (e) {
+        if (opts.showErrors) toast.error(errorText(e));
+      } finally {
+        refreshPendingFlag();
       }
-    } catch {
-      // Failed to check
-    }
+    },
+    [refreshPendingFlag, t]
+  );
 
-    return true;
-  }, []);
-
-  const doSync = useCallback(async (showToast = true) => {
-    setSyncing(true);
-    setSyncInfo("Scanning blockchain...");
-    try {
-      // The supporter connection is per-process — it does NOT survive an app
-      // restart or a wallet import — so (re)connect if this session isn't
-      // connected yet. Otherwise the backend has no RPC and sync fails with
-      // "Not connected to supporter" (which is why locking/unlocking "fixed" it).
-      if (!useSettingsStore.getState().connected) {
-        const info = await connectNode(DEFAULT_SUPPORTER);
-        setConnected(true, info.network, info.block_height);
-      }
-      // Backend uses its light default window (index 0 of each type + a small
-      // margin) — we only ever hand out one main address per type.
-      const result = await syncWallet(null);
-
-      // Snapshot existing UTXOs BEFORE updating the store.
-      // We key on aocl_leaf_index: every canonical UTXO has a unique AOCL
-      // position, and sync.rs filters out any UTXO without one.
-      const existingIds = new Set(
-        useWalletStore.getState().utxos.map((u: any) => u.aocl_leaf_index)
-      );
-
-      setBalance(result.balance);
-      setUtxos(result.utxos);
-      setSyncInfo(
-        `Found ${result.utxo_count} UTXOs in ${result.blocks_scanned} blocks`
-      );
-
-      // Only toast for genuinely new UTXOs
-      const newUtxos = result.utxos.filter((u: any) => !existingIds.has(u.aocl_leaf_index));
-      if (showToast && newUtxos.length > 0) {
-        toast.success(`Received ${newUtxos.length} new UTXO(s)!`);
-      }
-
-      const currentHeight = useSettingsStore.getState().blockHeight || 0;
-      await resolvePendingTx(currentHeight);
-    } catch (e) {
-      setSyncInfo(null);
-      if (showToast) toast.error(String(e));
-    } finally {
-      setSyncing(false);
-    }
-  }, [setBalance, setUtxos, resolvePendingTx, setConnected]);
-
+  // Arrival: history from app data, addresses, first sync.
   useEffect(() => {
-    if (!freshStart) {
-      hasPendingTx().then(setPendingBlocked).catch(() => { });
-      return;
+    useWalletStore.getState().loadOutgoingFromAppData();
+    if (!useWalletStore.getState().addresses) refreshAddresses();
+    refreshPendingFlag();
+    if (freshImport || freshUnlock) {
+      window.history.replaceState({}, "");
+      doSync({ notify: freshUnlock, showErrors: false });
+    } else if (useWalletStore.getState().lastSyncAt === 0) {
+      doSync({ notify: false, showErrors: false });
     }
-
-    window.history.replaceState({}, "");
-
-    let cancelled = false;
-    const init = async () => {
-      if (!useSettingsStore.getState().connected) {
-        try {
-          const info = await connectNode(DEFAULT_SUPPORTER);
-          if (cancelled) return;
-          setConnected(true, info.network, info.block_height);
-        } catch {
-          if (cancelled) return;
-          hasPendingTx().then(setPendingBlocked).catch(() => { });
-          return;
-        }
-      }
-
-      if (!cancelled) {
-        // Show the "Received N new UTXO(s)!" toast on unlock (store is
-        // persisted, so only genuinely new UTXOs will trigger it), but
-        // stay silent on import/create (everything is "new" to the fresh
-        // local store — it would be misleading to toast for historical
-        // funds).
-        await doSync(freshUnlock);
-      }
-    };
-    init();
-    return () => { cancelled = true; };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Safety net: addresses are normally generated on unlock/import. If the cache
-  // is empty (e.g. a transient failure there), generate them once here. This is
-  // async/off-main-thread, so it does NOT freeze the UI, and the guard means it
-  // never re-runs on a normal revisit.
+  // A send that just finished makes the pending flag appear. Its result
+  // sheet belongs to the Send screen: once back here it is not needed.
   useEffect(() => {
-    if (mainAddresses.generation) return;
-    generateMainAddresses(null, network || "main")
-      .then(setMainAddresses)
-      .catch(() => { });
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    refreshPendingFlag();
+    if (sendPhase === "done") useSendStore.getState().reset();
+  }, [sendPhase, refreshPendingFlag]);
 
+  // Follow the chain: poll the height and sync when a new block arrives.
   useEffect(() => {
-    if (!connected) return;
-    const fetchHeight = async () => {
+    const poll = async () => {
+      setNow(Date.now());
+      const sending = useSendStore.getState().phase === "sending";
+      if (!useSettingsStore.getState().connected) {
+        // Lost the node (or never reached it): keep retrying quietly.
+        if (!isSyncing() && !sending) doSync({ notify: true, showErrors: false });
+        return;
+      }
       try {
         const height = await getBlockHeight();
-        setConnected(true, network ?? undefined, height);
-      } catch { /* offline */ }
+        setBlockHeight(height);
+        const { lastSyncHeight: synced } = useWalletStore.getState();
+        if (height > synced && !isSyncing() && !sending) {
+          doSync({ notify: true, showErrors: false });
+        }
+      } catch {
+        /* offline — the status line shows it after the next sync attempt */
+      }
     };
-    fetchHeight();
-    const interval = setInterval(fetchHeight, 30000);
-    return () => clearInterval(interval);
-  }, [connected]);
+    const interval = setInterval(poll, 30_000);
+    const onVisible = () => document.visibilityState === "visible" && poll();
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [connected, doSync, setBlockHeight]);
 
-  const handleCopyTabAddress = () => {
-    if (!tabAddress) return;
-    // Copy the raw lowercase bech32m address (not the uppercased QR payload).
-    navigator.clipboard.writeText(tabAddress);
-    toast.success("Address copied!");
+  const handleNewAddress = async () => {
+    if (creating) return;
+    setCreating(true);
+    try {
+      const entry = await newAddress(addrTab);
+      const store = useWalletStore.getState();
+      if (store.addresses) store.setAddresses({ ...store.addresses, [addrTab]: entry });
+      else await refreshAddresses();
+      toast.success(t("wallet.newAddressCreated", { type: tab.label, index: entry.index }));
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setCreating(false);
+    }
   };
 
-  const tabAddressDisplay = tabAddress
-    ? `${tabAddress.slice(0, 14)}…${tabAddress.slice(-8)}`
-    : "Generating…";
+  // Sync status line.
+  let statusDot = "bg-[var(--npt-success)]";
+  let statusText = t("wallet.notSynced");
+  if (syncing) {
+    statusDot = "bg-white animate-pulse";
+    statusText = t("wallet.syncing");
+  } else if (syncStatus === "error") {
+    statusDot = "bg-[var(--npt-error)]";
+    statusText = t("wallet.offline");
+  } else if (lastSyncAt > 0) {
+    statusText = t("wallet.synced", { height: formatHeight(lastSyncHeight), ago: timeAgo(lastSyncAt, now) });
+  }
 
   return (
     <div className="flex flex-col h-full bg-[var(--npt-blue)] safe-top">
       <div className="flex items-center px-2 py-2">
-        <h1 className="flex-1 text-center text-lg text-white font-semibold">My Wallet</h1>
+        <h1 className="flex-1 text-center text-lg text-white font-semibold">{t("wallet.title")}</h1>
       </div>
-      <div className="animate-fade-in h-full flex flex-col justify-between ">
-        {/* Balance area */}
-        <div className="h-8/24  flex flex-col items-center justify-center px-2">
-          <div className="text-4xl font-bold text-white tracking-tight">
-            {confirmedBalance.toFixed(4)} NPT
-          </div>
-          <p className="text-sm text-white/60 mt-1">
-            Confirmed {unspentUtxos.length} UTXO{unspentUtxos.length !== 1 ? "s" : ""}
-            {utxos.length > unspentUtxos.length && (
-              <span> ({utxos.length - unspentUtxos.length} spent)</span>
-            )}
-          </p>
 
+      <div className="flex-1 min-h-0 flex flex-col animate-fade-in">
+        {/* Balance */}
+        <div className="flex flex-col items-center px-4 pt-1">
+          <div className="text-4xl font-bold text-white tracking-tight text-center break-all">
+            {formatAmount(available)} NPT
+          </div>
+          {locked > 0n && (
+            <p className="text-sm text-white/75 mt-1">{t("wallet.locked", { amount: formatAmount(locked) })}</p>
+          )}
+          <button
+            onClick={() => !syncing && doSync({ notify: true, showErrors: true })}
+            className="mt-2 flex items-center gap-1.5 px-3 py-0.5 rounded-full bg-white/15 text-xs text-white/90 active:opacity-80"
+            title={syncError ? errorText(syncError) : undefined}
+          >
+            <span className={`w-2 h-2 rounded-full ${statusDot}`} />
+            <span>{statusText}</span>
+          </button>
         </div>
 
-        <div className="h-1/4 relative py-10 w-full">
-          {(
-            <PendingBubble amount={pendingOutgoing.toFixed(4)} />
-          )}
-          <img
-            src="/wave-chart.svg"
-            alt=""
-            className="absolute left-1/2 -translate-x-1/2 left-0 min-w-full h-[225px] overflow-hidden"
+        {/* Timeline: the payment on its way, or the latest payments */}
+        <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+          <TxTimeline
+            pendingTx={pendingTx}
+            pendingBlocked={pendingBlocked}
+            onOpenSending={() => navigate("/send")}
+            onOpenPending={() => setShowPending(true)}
+            onOpenConfirmed={(tx) => setDetail({ kind: "out", tx })}
+            onOpenHistory={() => navigate("/history")}
+            onOpenReceive={() =>
+              current &&
+              setQr({ title: t("wallet.receiveTitle", { type: tab.label, index: current.index }), address: current.address })
+            }
           />
         </div>
 
-        <div className="h-1/6 z-10 px-3 flex flex-col justify-center gap-1.5">
-          {/* Address-type tabs */}
+        {/* Receive */}
+        <div className="z-10 px-3 pb-3 flex flex-col gap-1.5">
           <div className="flex gap-1 justify-center">
-            {ADDR_TABS.map((t) => (
+            {ADDR_TABS.map((x) => (
               <button
-                key={t.key}
-                onClick={() => setAddrTab(t.key)}
+                key={x.key}
+                onClick={() => setAddrTab(x.key)}
                 className={`px-3 py-0.5 rounded-full text-xs font-semibold transition-colors ${
-                  addrTab === t.key
-                    ? "bg-white text-[var(--npt-blue)]"
-                    : "bg-white/20 text-white"
+                  addrTab === x.key ? "bg-white text-[var(--npt-blue)]" : "bg-white/20 text-white"
                 }`}
               >
-                {t.label}
+                {x.label}
               </button>
             ))}
           </div>
-          {/* Address + actions (QR only for the short formats) */}
           <div className="flex items-center gap-2 bg-white rounded-full px-4 py-2 shadow-xl border border-[var(--npt-border)]">
-            <span className="flex-1 text-xs font-mono text-[var(--npt-black)] truncate text-center">
-              {tabAddressDisplay}
+            <span className="flex-1 text-xs font-mono text-[var(--npt-text)] truncate text-center">
+              {current ? shortAddress(current.address, 14, 8) : t("wallet.generating")}
             </span>
-            {tabHasQr && (
-              <button
-                onClick={() => setQrOpen(true)}
-                className="shrink-0 text-[var(--npt-blue)] active:opacity-70"
-                aria-label="Show QR code"
-              >
-                <QrCode size={16} />
-              </button>
-            )}
             <button
-              onClick={handleCopyTabAddress}
+              onClick={() =>
+                current &&
+                setQr({ title: t("wallet.receiveTitle", { type: tab.label, index: current.index }), address: current.address })
+              }
+              className="shrink-0 text-[var(--npt-blue)] active:opacity-70"
+              aria-label={t("common.showQr")}
+            >
+              <QrCode size={16} />
+            </button>
+            <button
+              onClick={() => current && copyWithToast(current.address, "address")}
               className="shrink-0 text-[var(--npt-text)] active:opacity-70"
-              aria-label="Copy address"
+              aria-label={t("common.copyAddress")}
             >
               <Copy size={16} />
             </button>
           </div>
-        </div>
-        <div className={`h-1/4 z-10 bg-white rounded-t-2xl flex flex-col items-center ${pendingBlocked ? 'gap-2 justify-between pb-4' : 'gap-6 justify-center'}`}>
-
-
-          {/* Pending transaction banner */}
-          {pendingBlocked && (
-            <div className="w-full flex justify-center gap-2 py-2 rounded-t-xl bg-[var(--npt-warning)]/90">
-              <Clock size={16} className="text-[var(--npt-white)] shrink-0" />
-              <span className="text-xs text-[var(--npt-white)] font-medium">
-                Sync to check status
-              </span>
-            </div>
-          )}
-
-          {/* Send button */}
-          <div className="flex w-full justify-center">
+          <div className="flex justify-center gap-5 text-xs font-semibold text-white">
+            {tab.canRenew && (
+              <button
+                onClick={handleNewAddress}
+                disabled={creating || !current}
+                className="flex items-center gap-1 disabled:opacity-60 active:opacity-80"
+              >
+                <Plus size={14} /> <span>{creating ? t("wallet.creating") : t("wallet.newAddress")}</span>
+              </button>
+            )}
             <button
-              onClick={() => navigate("/send")}
-              disabled={pendingBlocked || syncing}
-              className="flex w-1/2 items-center justify-center gap-3 bg-[var(--npt-blue)] rounded-full py-1.5 disabled:opacity-60 active:opacity-90 transition-opacity"
+              onClick={() => setShowAddresses(true)}
+              className="flex items-center gap-1 active:opacity-80"
             >
-              <div className="w-5 h-5 rounded-full border-2 border-white border-dotted flex items-center">
-                <Send size={14} className="text-white rotate-45" />
-              </div>
-              <span className="text-white font-semibold text-base">Send</span>
+              <List size={14} /> <span>{t("wallet.allAddresses")}</span>
             </button>
           </div>
-          {/* Sync button */}
-          <div className="flex items-center gap-2 px-2 w-full">
-            <button
-              onClick={() => doSync(true)}
-              disabled={syncing}
-              className="flex-1 py-0.5 rounded-full bg-[var(--npt-blue)] text-white text-sm font-semibold disabled:opacity-70 active:opacity-90 transition-opacity"
-            >
-              {syncing ? "Syncing..." : "Sync Wallet"}
-            </button>
-            <button
-              onClick={() => doSync(true)}
-              disabled={syncing}
-              className="p-2 text-[var(--npt-blue)]"
-            >
-              <RefreshCw size={18} className={syncing ? "animate-spin" : ""} />
-            </button>
-          </div>
-
-          {/* Sync info
-          {syncInfo && !syncing && (
-            <p className="text-xs text-[var(--npt-muted)]">{syncInfo}</p>
-          )} */}
         </div>
-
       </div>
 
-      {/* QR code modal (short address formats) */}
-      {qrOpen && (
-        <div
-          className="fixed inset-0 z-40 bg-black/50 flex items-center justify-center px-6"
-          onClick={() => setQrOpen(false)}
-        >
-          <div
-            className="bg-white rounded-2xl p-5 flex flex-col items-center gap-3 w-full max-w-sm"
-            onClick={(e) => e.stopPropagation()}
+      {/* Actions */}
+      <div className="z-10 bg-white rounded-t-2xl flex flex-col items-center gap-3 px-3 pt-4 pb-3">
+        <div className="flex w-full justify-center">
+          <button
+            onClick={() => navigate("/send")}
+            disabled={pendingBlocked || sendPhase === "sending" || syncing}
+            className="flex w-1/2 items-center justify-center gap-3 bg-[var(--npt-blue)] rounded-full py-1.5 disabled:opacity-60 active:opacity-90 transition-opacity"
           >
-            <h3 className="text-base font-semibold text-[var(--npt-text)]">
-              Receive · {ADDR_TABS.find((t) => t.key === addrTab)?.label}
-            </h3>
-            {tabAddress && (
-              <QRCodeSVG
-                value={`NPT:${tabAddress.toUpperCase()}`}
-                level="L"
-                size={224}
-                marginSize={2}
-                bgColor="#ffffff"
-                fgColor="#000000"
-              />
-            )}
-            <p className="text-[10px] font-mono text-[var(--npt-muted)] break-all text-center">
-              {tabAddress}
-            </p>
-            <button
-              onClick={() => setQrOpen(false)}
-              className="mt-1 px-8 py-1.5 rounded-full bg-[var(--npt-blue)] text-white text-sm font-semibold active:opacity-90"
-            >
-              Close
-            </button>
-          </div>
+            <div className="w-5 h-5 rounded-full border-2 border-white border-dotted flex items-center">
+              <Send size={14} className="text-white rotate-45" />
+            </div>
+            <span className="text-white font-semibold text-base">{t("wallet.send")}</span>
+          </button>
         </div>
-      )}
+        <div className="flex items-center gap-2 px-2 w-full">
+          <button
+            onClick={() => doSync({ notify: true, showErrors: true })}
+            disabled={syncing}
+            className="flex-1 py-0.5 rounded-full bg-[var(--npt-blue)] text-white text-sm font-semibold disabled:opacity-70 active:opacity-90 transition-opacity"
+          >
+            {syncing ? t("wallet.syncingButton") : t("wallet.syncButton")}
+          </button>
+          <button
+            onClick={() => doSync({ notify: true, showErrors: true })}
+            disabled={syncing}
+            className="p-2 text-[var(--npt-blue)]"
+            aria-label={t("wallet.sync")}
+          >
+            <RefreshCw size={18} className={syncing ? "animate-spin" : ""} />
+          </button>
+        </div>
+      </div>
 
       <NavBar />
-      {/* White bottom section */}
 
-
-
+      {qr && <QrModal title={qr.title} address={qr.address} onClose={() => setQr(null)} />}
+      <AddressesSheet
+        open={showAddresses}
+        keyType={addrTab}
+        onClose={() => setShowAddresses(false)}
+        onShowQr={(address, index) =>
+          setQr({ title: t("wallet.receiveTitle", { type: keyTypeLabel(addrTab), index }), address })
+        }
+        onChanged={() => refreshAddresses()}
+      />
+      <TxDetailSheet item={detail} onClose={() => setDetail(null)} />
+      <PendingTxSheet
+        open={showPending}
+        tx={pendingTx}
+        onClose={() => setShowPending(false)}
+        onForgotten={() => {
+          setShowPending(false);
+          refreshPendingFlag();
+        }}
+      />
     </div>
   );
 }
