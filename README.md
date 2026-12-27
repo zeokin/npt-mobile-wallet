@@ -15,7 +15,7 @@ All private keys are derived and stored locally on the device. Transactions are 
   - `components/` — sheets (addresses, pending transaction, history details, change password, language) and the wallet timeline
   - `components/ui/` — shared UI components (NavBar, bottom sheet, QR code, toggle, …)
   - `i18n/` — UI translations: `en.ts` is the source; every other language has the same keys (checked by TypeScript)
-- `src-tauri/` — Rust backend (neptune-core crates 0.20.x, Triton VM 9)
+- `src-tauri/` — Rust backend (neptune-core crates 0.21.x, Triton VM 9.1)
   - `src/lib.rs` — Tauri commands and app state
   - `src/session.rs` — unlocked-wallet session, auto-lock clock, password-attempt limiter
   - `src/seed.rs` — BIP39 mnemonic + AES-256-GCM + Argon2id KDF, atomic seed file writes

@@ -31,18 +31,19 @@ async-trait = "0.1"
 rayon = "1"
 
 # Neptune-core types for key derivation and transaction building.
-# 0.20.x is the current neptune-core release line: it knows softfork epsilon
+# 0.21.x is the current neptune-core release line (same consensus rules and
+# proof version as 0.20.x): it knows softfork epsilon
 # (main net block 62,500), proves with Triton VM 9 and no longer links the
 # legacy Triton VM 7 prover. The wallet-facing API is unchanged from 0.17.1
 # apart from the removed legacy prover.
-neptune-primitives = "0.20.1"
-neptune-consensus = "0.20.1"
-neptune-wallet = "0.20.1"
-neptune-mutator-set = "0.20.1"
-neptune-rpc-api = "0.20.1"
+neptune-primitives = "0.21.0"
+neptune-consensus = "0.21.0"
+neptune-wallet = "0.21.0"
+neptune-mutator-set = "0.21.0"
+neptune-rpc-api = "0.21.0"
 # Only for `Txid` (the transaction id shown to the user / kept for pending
 # transactions). Depends on nothing beyond the crates above.
-neptune-mempool = "0.20.1"
+neptune-mempool = "0.21.0"
 
 # Seed management
 bip39 = { version = "2.1", features = ["zeroize"] }
